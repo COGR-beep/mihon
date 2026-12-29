@@ -1,0 +1,232 @@
+name: Fork Maintenance
+
+on:
+  schedule:
+    - cron: "0 14 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: fork-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintain:
+    name: Hygiene, extensionLib, and Upstream Sync
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OWNER: COGR-beep
+      MIHON_REPO: COGR-beep/mihon
+      EXT_SOURCE_REPO: COGR-beep/keiyoushi-extensions-source
+      UPSTREAM_URL: https://github.com/mihonapp/mihon.git
+      ISSUE_TITLE: "[Maintenance] Mihon Fork Status"
+      EXPECTED_APP_ID: app.mihon.cogrbeep
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Run hygiene and cross-repo extensionLib checks
+        id: checks
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          issues = []
+
+          gradle = Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          expected_app_id = os.environ["EXPECTED_APP_ID"]
+          if f'applicationId = "{expected_app_id}"' not in gradle:
+              issues.append(f"applicationId is not `{expected_app_id}` in `app/build.gradle.kts`")
+
+          updater = Path("app/src/main/java/eu/kanade/tachiyomi/data/updater/AppUpdateChecker.kt").read_text(encoding="utf-8")
+          mihon_repo = os.environ["MIHON_REPO"]
+          if f'"{mihon_repo}"' not in updater or ("mihonapp" + "/mihon") in updater:
+              issues.append(f"`AppUpdateChecker.kt` must point exclusively to `{mihon_repo}`")
+
+          manifest = Path("app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+          if 'android:scheme="mihon"' not in manifest or 'android:scheme="app.mihon"' not in manifest or 'android:host="comick-auth"' not in manifest:
+              issues.append("Tracker OAuth schemes (`mihon://`, `app.mihon://comick-auth`) missing from `AndroidManifest.xml`")
+
+          for wf in ("build.yml", "release.yml"):
+              txt = Path(".github/workflows", wf).read_text(encoding="utf-8")
+              if ("mihonapp" + "/mihon") in txt or "-Pinclude-telemetry=false" not in txt:
+                  issues.append(f"Workflow `.github/workflows/{wf}` drifted from fork configuration")
+
+          # Cross-repo extensionLib check
+          loader = Path("app/src/main/java/eu/kanade/tachiyomi/extension/util/ExtensionLoader.kt").read_text(encoding="utf-8")
+          m_sup = re.search(r"SUPPORTED_LIB_VERSIONS\s*=\s*listOf\(([^)]+)\)", loader)
+          supported = [float(x.strip()) for x in m_sup.group(1).split(",") if x.strip()] if m_sup else []
+
+          ext_repo = os.environ["EXT_SOURCE_REPO"]
+          const_path = "gradle/build-logic/src/main/kotlin/io/github/keiyoushi/gradle/internal/Constant.kt"
+          api_res = subprocess.run(
+              ["gh", "api", f"repos/{ext_repo}/contents/{const_path}"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          if api_res.returncode != 0:
+              issues.append(f"Could not fetch `Constant.kt` from `{ext_repo}`: {api_res.stderr.strip()}")
+          else:
+              payload = json.loads(api_res.stdout)
+              const_txt = base64.b64decode(payload["content"]).decode("utf-8")
+              m_ext = re.search(r'EXTENSION_LIB_VERSION\s*=\s*"([^"]+)"', const_txt)
+              if not m_ext:
+                  issues.append("Could not parse `EXTENSION_LIB_VERSION` from extensions fork")
+              elif float(m_ext.group(1)) not in supported:
+                  issues.append(
+                      f"**extensionLib mismatch**: extensions fork uses `{m_ext.group(1)}`, "
+                      f"but Mihon supports `{supported}`"
+                  )
+              else:
+                  print(f"OK: extensionLib aligned ({m_ext.group(1)} in {supported})")
+
+          Path("/tmp/maintenance_issues.json").write_text(json.dumps(issues, indent=2), encoding="utf-8")
+          for item in issues:
+              print(f"ISSUE: {item}")
+          PY
+
+      - name: Check upstream for updates and open/update sync PR
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          issues_path = Path("/tmp/maintenance_issues.json")
+          issues = json.loads(issues_path.read_text(encoding="utf-8"))
+          repo = os.environ["MIHON_REPO"]
+          upstream_url = os.environ["UPSTREAM_URL"]
+
+          subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+          subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "remote", "add", "upstream", upstream_url], check=False)
+          subprocess.run(["git", "fetch", "upstream", "main"], check=True)
+
+          ahead_res = subprocess.run(
+              ["git", "rev-list", "--count", "main..upstream/main"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          ahead = int(ahead_res.stdout.strip())
+          print(f"Upstream commits ahead of main: {ahead}")
+
+          if ahead > 0:
+              commits_res = subprocess.run(
+                  ["git", "log", "--oneline", "-n", "25", "main..upstream/main"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              commit_list = commits_res.stdout.strip()
+              subprocess.run(["git", "checkout", "-B", "sync/upstream", "main"], check=True)
+              merge_res = subprocess.run(
+                  ["git", "merge", "--no-ff", "--no-edit", "upstream/main"],
+                  capture_output=True,
+                  text=True,
+                  check=False,
+              )
+              if merge_res.returncode != 0:
+                  conflicts = subprocess.run(
+                      ["git", "diff", "--name-only", "--diff-filter=U"],
+                      capture_output=True,
+                      text=True,
+                      check=False,
+                  ).stdout.strip()
+                  subprocess.run(["git", "merge", "--abort"], check=False)
+                  subprocess.run(["git", "checkout", "main"], check=True)
+                  issues.append(
+                      f"Upstream sync has merge conflicts ({ahead} new commit(s)). "
+                      f"Conflicting files:\n```\n{conflicts or merge_res.stdout.strip()}\n```"
+                  )
+              else:
+                  subprocess.run(["git", "push", "--force-with-lease", "origin", "sync/upstream"], check=True)
+                  pr_body = (
+                      f"Automated upstream sync from `mihonapp/mihon` (**{ahead}** commit(s)).\n\n"
+                      f"### Recent commits\n```\n{commit_list}\n```\n\n"
+                      "Review CI checks (including Fork Hygiene Check), then merge when ready."
+                  )
+                  existing = subprocess.run(
+                      ["gh", "pr", "list", "-R", repo, "--head", "sync/upstream", "--state", "open", "--json", "number"],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  prs = json.loads(existing.stdout)
+                  if prs:
+                      pr_num = str(prs[0]["number"])
+                      subprocess.run(["gh", "pr", "edit", pr_num, "-R", repo, "--body", pr_body], check=True)
+                      print(f"Updated existing sync PR #{pr_num}")
+                  else:
+                      subprocess.run(
+                          [
+                              "gh", "pr", "create", "-R", repo,
+                              "--base", "main", "--head", "sync/upstream",
+                              "--title", f"Sync upstream Mihon ({ahead} commits)",
+                              "--body", pr_body,
+                          ],
+                          check=True,
+                      )
+                      print("Created new sync PR")
+                  subprocess.run(["git", "checkout", "main"], check=True)
+
+          issues_path.write_text(json.dumps(issues, indent=2), encoding="utf-8")
+          PY
+
+      - name: Update rolling maintenance issue
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          repo = os.environ["MIHON_REPO"]
+          title = os.environ["ISSUE_TITLE"]
+          issues = json.loads(Path("/tmp/maintenance_issues.json").read_text(encoding="utf-8"))
+
+          subprocess.run(
+              ["gh", "label", "create", "maintenance", "-R", repo, "--color", "d93f0b", "--description", "Automated fork maintenance status", "--force"],
+              check=False,
+          )
+          res = subprocess.run(
+              ["gh", "issue", "list", "-R", repo, "--state", "open", "--search", f'"{title}" in:title', "--json", "number,title"],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          open_issues = [i for i in json.loads(res.stdout) if i["title"] == title]
+
+          if issues:
+              body = "## Automated Fork Maintenance Issues\n\n" + "\n".join(f"- {item}" for item in issues)
+              if open_issues:
+                  num = str(open_issues[0]["number"])
+                  subprocess.run(["gh", "issue", "edit", num, "-R", repo, "--body", body], check=True)
+                  subprocess.run(["gh", "issue", "comment", num, "-R", repo, "--body", body], check=True)
+              else:
+                  subprocess.run(["gh", "issue", "create", "-R", repo, "--title", title, "--body", body, "--label", "maintenance"], check=True)
+              sys.exit(1)
+          elif open_issues:
+              num = str(open_issues[0]["number"])
+              subprocess.run(
+                  ["gh", "issue", "close", num, "-R", repo, "--comment", "All fork maintenance checks are green again."],
+                  check=True,
+              )
+          print("Maintenance status: HEALTHY")
+          PY
